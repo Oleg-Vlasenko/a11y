@@ -181,6 +181,8 @@ def route_nearest_stop(cur, a):
     НОВАЯ ВЕТКА: маршрут от произвольной точки А до ближайшей остановки
     по сетевой стоимости пешеходного графа.
     """
+    print(f"[NEAREST_STOP] request start: A(lat={a[0]}, lng={a[1]}), max_snap={MAX_SNAP_DISTANCE}m", flush=True)
+
     # Точка А приходит в WGS84 (lat/lng); граф и остановки хранятся в EPSG:32636.
     point_a_geom = """
         ST_Transform(
@@ -193,9 +195,22 @@ def route_nearest_stop(cur, a):
     )
 
     if not a_snap:
+        print("[NEAREST_STOP] A snap failed: no eligible graph edge found", flush=True)
         return {"status": "no_route", "error": "Не найдено ребро графа для точки А", "route": []}
 
+    print(
+        "[NEAREST_STOP] A snap: "
+        f"edge_id={a_snap['edge_id']}, fraction={a_snap['fraction']}, "
+        f"distance={a_snap['snap_distance']}m",
+        flush=True,
+    )
+
     if a_snap["snap_distance"] > MAX_SNAP_DISTANCE:
+        print(
+            f"[NEAREST_STOP] A snap rejected: distance={a_snap['snap_distance']}m "
+            f"> max={MAX_SNAP_DISTANCE}m",
+            flush=True,
+        )
         return {
             "status": "snap_too_far",
             "error": "Точка А слишком далеко от пешеходного графа",
@@ -230,8 +245,17 @@ def route_nearest_stop(cur, a):
         ORDER BY s.fid
     """)
     stops = cur.fetchall()
+    print(f"[NEAREST_STOP] stops fetched: count={len(stops)}", flush=True)
+    for stop in stops:
+        print(
+            "[NEAREST_STOP] stop snap: "
+            f"fid={stop['fid']}, name={stop['name']!r}, edge_id={stop['edge_id']}, "
+            f"fraction={stop['fraction']}, snap_distance={stop['snap_distance']}m",
+            flush=True,
+        )
 
     if not stops:
+        print("[NEAREST_STOP] no stops with non-null geometry", flush=True)
         return {"status": "no_stops", "error": "В таблице остановок нет точек", "route": []}
 
     far_stops = [
@@ -244,14 +268,21 @@ def route_nearest_stop(cur, a):
         if s["snap_distance"] is None or s["snap_distance"] > MAX_SNAP_DISTANCE
     ]
     if far_stops:
+        print(f"[NEAREST_STOP] stops rejected as too far: {far_stops}", flush=True)
         # Не исключаем молча остановки: сообщаем, что часть точек не привязана надёжно.
         stops = [
             s for s in stops
             if s["snap_distance"] is not None
             and s["snap_distance"] <= MAX_SNAP_DISTANCE
         ]
+    print(
+        "[NEAREST_STOP] candidates after snap-distance filter: "
+        f"{[int(s['fid']) for s in stops]}",
+        flush=True,
+    )
 
     if not stops:
+        print("[NEAREST_STOP] no stops remain after snap-distance filter", flush=True)
         return {
             "status": "stops_too_far",
             "error": "Ни одна остановка не находится достаточно близко к пешеходному графу",
@@ -289,6 +320,13 @@ def route_nearest_stop(cur, a):
         FROM route_points
     """
 
+    print(
+        "[NEAREST_STOP] pgr_withPoints input: "
+        f"A virtual_id=-1, edge_id={a_snap['edge_id']}, fraction={a_snap['fraction']}; "
+        f"stops={[(int(s['fid']), -(1000000 + int(s['fid'])), int(s['edge_id']), float(s['fraction'])) for s in stops]}",
+        flush=True,
+    )
+
     # Загружаем геометрию рёбер, чтобы сформировать точные части маршрута.
     cur.execute("""
         SELECT
@@ -315,6 +353,12 @@ def route_nearest_stop(cur, a):
     for stop in stops:
         stop_pid = 1000000 + int(stop["fid"])
         stop_virtual = -stop_pid
+        print(
+            "[NEAREST_STOP] evaluating candidate: "
+            f"fid={stop['fid']}, name={stop['name']!r}, virtual_id={stop_virtual}, "
+            f"edge_id={stop['edge_id']}, fraction={stop['fraction']}",
+            flush=True,
+        )
 
         cur.execute("""
             SELECT seq, path_seq, node, edge, cost, agg_cost
@@ -331,11 +375,36 @@ def route_nearest_stop(cur, a):
         """, (EDGES_ALL, points_sql, -1, stop_virtual))
         rows = cur.fetchall()
 
-        if not rows or rows[-1]["edge"] != -1:
+        if not rows:
+            print(
+                f"[NEAREST_STOP] candidate fid={stop['fid']}: pgr_withPoints returned no rows",
+                flush=True,
+            )
             continue
 
-        route_cost = float(rows[-1]["agg_cost"])
+        terminal = rows[-1]
+        if terminal["edge"] != -1:
+            print(
+                f"[NEAREST_STOP] candidate fid={stop['fid']}: unreachable; "
+                f"rows={len(rows)}, last_row={dict(terminal)}",
+                flush=True,
+            )
+            continue
+
+        route_cost = float(terminal["agg_cost"])
+        path_summary = [
+            {"path_seq": r["path_seq"], "node": r["node"], "edge": r["edge"],
+             "cost": r["cost"], "agg_cost": r["agg_cost"]}
+            for r in rows
+        ]
+        print(
+            f"[NEAREST_STOP] candidate fid={stop['fid']}: reachable, "
+            f"rows={len(rows)}, network_cost={route_cost}, path={path_summary}",
+            flush=True,
+        )
+
         if best is None or route_cost < best["network_cost"]:
+            previous_best = best["fid"] if best is not None else None
             best = {
                 "fid": int(stop["fid"]),
                 "name": stop["name"],
@@ -346,14 +415,34 @@ def route_nearest_stop(cur, a):
                 "virtual_id": stop_virtual,
             }
             best_rows = rows
+            print(
+                f"[NEAREST_STOP] new best: fid={best['fid']} "
+                f"(previous_best_fid={previous_best}), network_cost={route_cost}",
+                flush=True,
+            )
+        else:
+            print(
+                f"[NEAREST_STOP] candidate fid={stop['fid']} not selected: "
+                f"network_cost={route_cost} >= best_cost={best['network_cost']} "
+                f"(best_fid={best['fid']})",
+                flush=True,
+            )
 
     if best is None:
+        print("[NEAREST_STOP] no reachable stop candidates", flush=True)
         return {
             "status": "no_route",
             "error": "Не удалось построить маршрут ни до одной остановки",
             "src_edge": int(a_snap["edge_id"]),
             "route": [],
         }
+
+    print(
+        f"[NEAREST_STOP] selected stop: fid={best['fid']}, name={best['name']!r}, "
+        f"network_cost={best['network_cost']}, edge_id={best['edge_id']}, "
+        f"fraction={best['fraction']}, snap_distance={best['snap_distance']}m",
+        flush=True,
+    )
 
     # Собираем геометрию маршрута. Для каждого ребра используем фактические
     # доли отрезка между текущим и следующим узлом пути.
@@ -365,6 +454,7 @@ def route_nearest_stop(cur, a):
 
         info = edge_info.get(edge_id)
         if not info:
+            print(f"[NEAREST_STOP] route geometry: edge_id={edge_id} missing from edge_info", flush=True)
             continue
 
         current_node = int(row["node"])
@@ -386,6 +476,13 @@ def route_nearest_stop(cur, a):
 
         # Обычные вершины — концы ребра; виртуальные — точки внутри ребра.
         if from_fraction is None or to_fraction is None:
+            print(
+                f"[NEAREST_STOP] route geometry skipped: edge_id={edge_id}, "
+                f"from_node={current_node}, to_node={next_node}, "
+                f"from_fraction={from_fraction}, to_fraction={to_fraction}, "
+                f"source={info['source']}, target={info['target']}",
+                flush=True,
+            )
             continue
 
         geom = info["geom"]
@@ -419,7 +516,18 @@ def route_nearest_stop(cur, a):
             "cost": part_cost,
             "coords": coords,
         })
+        print(
+            f"[NEAREST_STOP] route geometry edge: edge_id={edge_id}, "
+            f"nodes={current_node}->{next_node}, fractions={from_fraction}->{to_fraction}, "
+            f"part_cost={part_cost}, coordinates={len(coords)}",
+            flush=True,
+        )
 
+    print(
+        f"[NEAREST_STOP] response: selected_fid={best['fid']}, "
+        f"network_cost={best['network_cost']}, output_edges={len(route_out)}",
+        flush=True,
+    )
     return {
         "status": "ok",
         "length": round(float(best["network_cost"]), 2),
@@ -468,6 +576,7 @@ def route():
             "error": f"unknown ROUTE_MODE: {ROUTE_MODE}"
         }), 500
 
+    print(f"[ROUTE] dispatch: mode={ROUTE_MODE}, A={a}", flush=True)
     conn = psycopg2.connect(**DB_CONFIG)
     try:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
